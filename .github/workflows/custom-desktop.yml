@@ -1,0 +1,748 @@
+name: Custom desktop build
+on:
+  push:
+    branches: ['custom/menu-v14.0.2']
+    paths: ['.github/workflows/custom-desktop.yml']
+permissions:
+  contents: read
+  actions: read
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  build-payload:
+    name: build-payload
+    runs-on: ubuntu-24.04
+    # 45: the converter's Docker toolchain is built here when engine-ci's cache of it is gone; +20
+    # for PS5Upload Play's Docker build when its cache is gone too.
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+          ref: ${{ github.sha }}
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 26
+          # Always the newest 26.x (security releases; the runner image can lag).
+          check-latest: true
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      # Every binary below takes its version from VERSION, so a tag that says
+      # otherwise would ship assets named for one version reporting another.
+      # Checked here, in the first job, so nothing is built for a bad tag.
+      - name: Sync version from VERSION
+        run: node scripts/update-version.js
+
+      - name: Install payload toolchain
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # Add LLVM apt repo for llvm-23 (not in Ubuntu 24.04 default repos)
+          sudo bash scripts/install-llvm-apt.sh 23
+          # See the note on the Tauri prerequisites step: bounded and retried,
+          # so a stalled mirror cannot hold the job (scripts/ci-apt.sh). Through
+          # ci-apt-latest.sh, here and in every apt step of this workflow: it runs main's copy
+          # of ci-apt.sh, so a mirror fix made after this tag was cut reaches a re-run of it
+          # (v12.6.6 was tagged and could never be published: its own copy kept failing).
+          bash scripts/ci-apt-latest.sh clang-23 llvm-23-dev lld-23 unzip python3
+
+      - name: Install pinned PS5 Payload SDK
+        run: sudo env PS5_SDK_INSTALL_DIR=/opt/ps5-payload-sdk bash scripts/install-ps5-sdk.sh
+
+      # make payload embeds the console web page (payload/Makefile: build/webui_page.c runs
+      # `npm run build:console` in client/), so the client's dependencies must be installed.
+      - name: Install client deps (console web page)
+        working-directory: client
+        run: npm ci --no-audit --no-fund
+
+      # The converter the helper carries (payload/convert), built in Docker. Its toolchain image
+      # comes from engine-ci's cache when main has saved one (same key); else build.sh builds it.
+      # Not saved from here: a tag's cache is not one later runs read.
+      - name: Restore the converter's toolchain image
+        id: convert-image
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/convert-toolchain.tar
+          key: ${{ runner.os }}-${{ runner.arch }}-convert-toolchain-${{ hashFiles('payload/convert/Dockerfile', 'payload/convert/prepare-rust-std.py', 'scripts/ps5-sdk.env') }}
+
+      - name: Load the converter's toolchain image
+        if: steps.convert-image.outputs.cache-hit == 'true'
+        run: docker load -i "$RUNNER_TEMP/convert-toolchain.tar"
+
+      - name: Build the converter (make console-convert)
+        timeout-minutes: 20
+        env:
+          DOCKER_BUILDKIT: 1
+        run: make console-convert
+
+      - name: Build payload ELF
+        env:
+          PS5_PAYLOAD_SDK: /opt/ps5-payload-sdk
+          # The SDK's prospero-llvm-config only looks for LLVM versions it knows,
+          # so point it at the CI-installed LLVM 23 explicitly.
+          LLVM_CONFIG: /usr/bin/llvm-config-23
+          # A release never ships a helper without the converter: payload/Makefile fails the
+          # build when payload/convert/ps5upload-convert.elf is missing.
+          CONVERT_REQUIRED: 1
+        run: make payload
+
+      - name: Sanity-check ELF shape
+        run: |
+          file payload/ps5upload.elf payload/installer/ps5upload-installer.elf
+          test -s payload/ps5upload.elf
+          test -s payload/installer/ps5upload-installer.elf
+          gzip -t payload/ps5upload.elf.gz payload/installer/ps5upload-installer.elf.gz
+          # The helper must be this release's version: a stale ELF embedded in the app is sent to
+          # consoles as the current helper (the app then never sends it by itself, and says so).
+          make check-helper-version
+
+      - name: Gzip payloads for bundling
+        run: |
+          gzip -kf payload/ps5upload.elf payload/installer/ps5upload-installer.elf
+          ls -la \
+            payload/ps5upload.elf payload/ps5upload.elf.gz \
+            payload/installer/ps5upload-installer.elf payload/installer/ps5upload-installer.elf.gz
+
+      # PS5Upload Play (apps/play), the native PS5 app: built in Docker by its own Makefile, checked
+      # against VERSION, and handed on with the ELFs as payload/play/PS5Upload-Play-FAKE99261-<v>.zip.
+      # The engine embeds it from there (engine build.rs) in every build that downloads this
+      # artifact, and create-release attaches it. Skipped while the app is not in the tree.
+      - name: Is PS5Upload Play in this tree?
+        id: play
+        run: scripts/play-app-ci.sh present | tee -a "$GITHUB_OUTPUT"
+
+      # engine-ci's cache of the app's toolchain when main has saved one (same key); not saved here.
+      - name: Restore PS5Upload Play's toolchain
+        id: play-cache
+        if: steps.play.outputs.present == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ${{ runner.temp }}/play-toolchain.tar
+            apps/play/.deps
+          key: ${{ runner.os }}-${{ runner.arch }}-play-toolchain-${{ hashFiles('apps/play/docker/**', 'apps/play/tooling/**', 'apps/play/tools/**', 'apps/play/Makefile') }}
+
+      - name: Load PS5Upload Play's toolchain image
+        if: steps.play.outputs.present == 'true' && steps.play-cache.outputs.cache-hit == 'true'
+        run: if [ -s "$RUNNER_TEMP/play-toolchain.tar" ]; then docker load -i "$RUNNER_TEMP/play-toolchain.tar"; fi
+
+      - name: Build PS5Upload Play
+        if: steps.play.outputs.present == 'true'
+        timeout-minutes: 30
+        env:
+          DOCKER_BUILDKIT: 1
+        run: |
+          scripts/play-app-ci.sh build payload/play
+          ls -la payload/play
+
+      # The same app folder as a PS5 package (PS5Upload-Play-PS5-FAKE99261-<v>.pkg) for consoles that
+      # install fake packages: the engine's package builder (ps5upload-fpkg, bin app-pkg) packs it
+      # with its blocks stored, reads it back, and checks the title id, version and files.
+      - name: Setup Rust (PS5Upload Play package)
+        if: steps.play.outputs.present == 'true'
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1 # rust-toolchain.toml
+
+      - name: Build PS5Upload Play package
+        if: steps.play.outputs.present == 'true'
+        timeout-minutes: 20
+        run: |
+          scripts/play-app-ci.sh pkg payload/play
+          ls -la payload/play
+
+      # PS5Upload Play PS4 (title FAKE99262): the same app built for the PS4 with the OpenOrbis
+      # toolchain (scripts/play-app-ci.sh ps4, pinned and checked), packed by our own PS4 writer.
+      - name: Build PS5Upload Play PS4 package
+        if: steps.play.outputs.present == 'true'
+        timeout-minutes: 30
+        run: |
+          scripts/play-app-ci.sh ps4 payload/play
+          ls -la payload/play
+
+      - name: Upload payload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ps5upload-payload
+          path: |
+            payload/ps5upload.elf
+            payload/ps5upload.elf.gz
+            payload/installer/ps5upload-installer.elf
+            payload/installer/ps5upload-installer.elf.gz
+            payload/play/*.zip
+            payload/play/*.pkg
+          if-no-files-found: error
+
+  # No `needs: build-payload`: setup (checkout, Node, Rust, npm ci, apt) runs while the payload
+  # builds, and the "Wait for the payload ELF" step holds the job just before the first step
+  # that reads the ELFs (the engine embeds them). A failed build-payload (bad tag, broken C)
+  # fails that step, so nothing is compiled for it; create-release still needs every job.
+  build-client:
+    name: build-client-${{ matrix.platform }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    # The Intel macOS runner took ~33 min for v5.35/5.36 and ran past 45 on
+    # v5.37.0, cancelling the whole release (create-release needs every build).
+    # 100 = the 75 a build may take plus the 25 minutes the payload wait gained (20 -> 45,
+    # scripts/release/wait-for-artifact.mjs): a wait for a queued build-payload must not eat
+    # the build's own time.
+    timeout-minutes: 100
+    env:
+      # "true" once the Azure Artifact Signing secrets are set (scripts/release/azure-sign.ps1).
+      # A step cannot read secrets in its `if`, so the switch is here.
+      WINDOWS_SIGNING: ${{ secrets.AZURE_SIGNING_ACCOUNT != '' }}
+      # "true" once the project's own macOS signing certificate is a secret (#1022,
+      # scripts/release/macos-sign.sh). Without it the Mac app stays ad-hoc signed as before.
+      MACOS_SIGNING: ${{ secrets.MACOS_SIGNING_P12_BASE64 != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            platform: macos
+            arch: x64
+            rust_target: x86_64-apple-darwin
+          - os: windows-2025
+            platform: windows
+            arch: x64
+            rust_target: x86_64-pc-windows-msvc
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+          ref: ${{ github.sha }}
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 26
+          # Always the newest 26.x (security releases; the runner image can lag).
+          check-latest: true
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Sync version from VERSION
+        run: node scripts/update-version.js
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.1 # rust-toolchain.toml
+          targets: ${{ matrix.rust_target }}
+
+      # Compile cache, read-only. A cache a tag run saves is visible to that tag alone, so
+      # saving here never helped a later release (it filled the shared 10 GiB and evicted CI's
+      # caches); what a tag run CAN read is main's. release-cache.yml runs this job's exact
+      # engine + desktop-dependency build on main with sccache writing, so the hundreds of
+      # dependency crates (and unchanged first-party ones) come from the cache here and only
+      # what changed, the final links and LTO are compiled. sccache never fails the build: a
+      # cache it cannot reach is a miss (SCCACHE_IGNORE_SERVER_IO_ERROR), and a server that
+      # does not start leaves cargo without the wrapper. Same three steps in release-cache.yml
+      # and ci's engine-target job (where they were measured).
+      # The registry key is the locks' registry/git crates only (.github/scripts/cargo-cache.mjs),
+      # so the release's version bump, which lives on the tag and not on main, still hits the
+      # entry release-cache saved on main.
+      - name: Cargo registry cache key
+        id: cache-key
+        shell: bash
+        run: node .github/scripts/cargo-cache.mjs key engine/Cargo.lock client/src-tauri/Cargo.lock >> "$GITHUB_OUTPUT"
+
+      - name: Restore cargo registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-registry-${{ steps.cache-key.outputs.deps }}
+          restore-keys: ${{ runner.os }}-cargo-registry-
+
+      - name: Install sccache
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        with:
+          tool: sccache@0.21.0
+
+      - name: Point sccache at the Actions cache
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+            // The v2 cache service (the only one GitHub runs now); without this sccache's
+            // backend speaks v1, and every read misses and every write fails.
+            core.exportVariable('ACTIONS_CACHE_SERVICE_V2', 'on');
+            core.exportVariable('SCCACHE_ERROR_LOG', `${process.env.RUNNER_TEMP}/sccache.log`);
+            core.exportVariable('SCCACHE_LOG', 'warn');
+            core.exportVariable('SCCACHE_GHA_ENABLED', 'true');
+            core.exportVariable('SCCACHE_GHA_RW_MODE', 'READ_ONLY');
+            core.exportVariable('SCCACHE_IGNORE_SERVER_IO_ERROR', '1');
+            core.exportVariable('SCCACHE_IDLE_TIMEOUT', '0');
+
+      - name: Start sccache
+        shell: bash
+        # Not on Windows: since Rust 1.100's build-dir layout rustc gets one -L per dependency,
+        # and sccache 0.18 starts rustc with the whole line, past Windows' limit (os error 206).
+        # Cargo alone passes it in a response file. Turn back on once sccache does the same.
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            echo "::notice::sccache is off on Windows (Rust 1.100 command lines are too long for it)"
+          elif sccache --start-server; then
+            echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          else
+            echo "::warning::sccache did not start; building without the compile cache"
+          fi
+
+      # Bounded and retried on purpose. During the v5.3.3 publish this step
+      # stalled inside apt for 45 minutes, ate the whole job budget, and took
+      # the release down with it — every other platform had already built
+      # fine. A hung mirror should cost one short retry, not the release, so
+      # the step gets its own timeout well under the job's 45.
+      #
+      # Per-connection timeouts were not enough: with the Azure mirror slow
+      # rather than dead, each package waited out its own timeout and the
+      # first of the three attempts used the whole step. scripts/ci-apt.sh
+      # puts each download attempt on a 4-minute clock, leaves the Azure
+      # mirror after a failed one, and installs offline once the files are in.
+      - name: Install Linux Tauri prerequisites
+        if: matrix.platform == 'linux'
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          bash scripts/ci-apt-latest.sh \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libasound2-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev \
+            libfuse2 \
+            patchelf \
+            build-essential \
+            clang \
+            libclang-dev \
+            curl \
+            wget \
+            file \
+            xdg-utils \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-libav \
+            gstreamer1.0-gl
+
+      - name: Ensure libclang for bindgen (Windows)
+        if: matrix.platform == 'windows'
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          # jpegxr's build runs bindgen, which loads libclang.dll into the
+          # HOST build process. windows-2025 ships LLVM; the leaner
+          # windows-11-arm image may not. Locate a host-arch libclang and
+          # pin LIBCLANG_PATH so clang-sys resolves it deterministically.
+          # Non-destructive: when a usable LLVM is already present we only
+          # export the path — a runner that already builds keeps working.
+          set -u
+          find_libclang() {
+            for d in \
+              "/c/Program Files/LLVM/bin" \
+              "/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/ARM64/bin" \
+              "/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/bin" \
+              "/c/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/ARM64/bin" \
+              "/c/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/bin"; do
+              if [ -f "$d/libclang.dll" ]; then echo "$d"; return 0; fi
+            done
+            return 1
+          }
+          dir="$(find_libclang || true)"
+          # Only auto-install on x64: choco's llvm is an x64 build and an
+          # x64 libclang.dll can't load into an arm64 host process, so on
+          # arm64 we rely on the image's preinstalled (arm64) LLVM above.
+          if [ -z "$dir" ] && [ "$ARCH" = "x64" ]; then
+            choco install llvm -y --no-progress
+            dir="$(find_libclang || true)"
+          fi
+          if [ -n "$dir" ]; then
+            win="$(cygpath -w "$dir")"
+            echo "LIBCLANG_PATH=$win" >> "$GITHUB_ENV"
+            echo "Using libclang at: $win"
+          else
+            echo "WARNING: no host libclang found; jpegxr/bindgen may fail" >&2
+          fi
+
+      # The desktop app's dependencies start compiling now, in the background, instead of with
+      # the engine below: npm ci and the wait for the payload ELF left the CPU idle for 2-4 min
+      # (Windows ARM64, the last leg, v12.6.3: 2.6 min). They read nothing from the payload; the
+      # engine step picks this build up and waits for it (build-engine-release.sh). After the
+      # Linux packages and LIBCLANG_PATH, which their build scripts need.
+      - name: Start compiling the desktop app's dependencies
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: scripts/release/build-engine-release.sh --start-desktop-deps
+
+      - name: Install client deps
+        working-directory: client
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck custom client
+        working-directory: client
+        run: npm run typecheck
+
+      - name: Wait for the payload ELF
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/release/wait-for-artifact.mjs ps5upload-payload build-payload
+
+      - name: Restore payload ELF
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ps5upload-payload
+          path: payload
+
+      - name: Verify payload resource in place
+        shell: bash
+        run: |
+          test -s payload/ps5upload.elf.gz
+          test -s payload/installer/ps5upload-installer.elf.gz
+          ls -la payload/ps5upload.elf.gz payload/installer/ps5upload-installer.elf.gz
+          # PS5Upload Play rides along once the app is in the tree (the engine embeds it).
+          if [ -f apps/play/Makefile ]; then ls -la payload/play/PS5Upload-Play-FAKE99261-*.zip; fi
+
+      - name: Build engine sidecar binary
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        # The engine and its RAR helper, with the desktop app's dependencies pre-built
+        # alongside (the script says why). release-cache.yml runs the same script on main,
+        # so this build reads its dependencies from the compile cache.
+        run: scripts/release/build-engine-release.sh
+
+      - name: Verify engine binary in place
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          target_root="engine/target/${RUST_TARGET}/release"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            test -s "$target_root/ps5upload-engine.exe"
+            test -s "$target_root/ps5upload-unrar.exe"
+            ls -la "$target_root/ps5upload-engine.exe" "$target_root/ps5upload-unrar.exe"
+          else
+            test -s "$target_root/ps5upload-engine"
+            test -s "$target_root/ps5upload-unrar"
+            ls -la "$target_root/ps5upload-engine" "$target_root/ps5upload-unrar"
+          fi
+          # The helper must not be a stub: it answers --version on the native runners
+          # (every leg but macOS x64, which is cross-built on Apple silicon and runs
+          # under Rosetta when present).
+          helper="$target_root/ps5upload-unrar"
+          [ "$RUNNER_OS" = "Windows" ] && helper="$helper.exe"
+          "$helper" --version || [ "$RUST_TARGET" = x86_64-apple-darwin ]
+
+      # macOS signing with the project's own certificate (#1022) — only when the secret exists;
+      # otherwise releases are ad-hoc signed exactly as before. Signed with the same certificate
+      # every release, an update is the same app to macOS, so the folder access users allowed
+      # stays (an ad-hoc signature is pinned to one build's hash). No Apple account: the
+      # certificate is self-made, and nothing is notarized (scripts/release/macos-sign.sh).
+      # The engine and the RAR helper are signed here because the app embeds them.
+      - name: Set up macOS signing (when signing is set up)
+        if: runner.os == 'macOS' && env.MACOS_SIGNING == 'true'
+        shell: bash
+        env:
+          MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
+          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+        run: scripts/release/macos-sign.sh setup
+
+      - name: Sign the engine (macOS, when signing is set up)
+        if: runner.os == 'macOS' && env.MACOS_SIGNING == 'true'
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          root="engine/target/$RUST_TARGET/release"
+          scripts/release/macos-sign.sh binary "$root/ps5upload-engine" com.phantomptr.ps5upload.engine
+          scripts/release/macos-sign.sh binary "$root/ps5upload-unrar" com.phantomptr.ps5upload.unrar
+          # Still runs once signed (not on the x64 leg, cross-built: see above).
+          "$root/ps5upload-unrar" --version || [ "$RUST_TARGET" = x86_64-apple-darwin ]
+
+      # Windows signing (Azure Artifact Signing) — only when the secrets exist; otherwise
+      # releases ship unsigned exactly as before. The engine exe and the RAR helper exe are signed
+      # here because the app embeds them; the app exe and the installer are signed by Tauri's
+      # signCommand below.
+      - name: Sign the engine (Windows, when signing is set up)
+        if: runner.os == 'Windows' && env.WINDOWS_SIGNING == 'true'
+        shell: pwsh
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+        run: |
+          ./scripts/release/azure-sign.ps1 "engine/target/$env:RUST_TARGET/release/ps5upload-engine.exe"
+          ./scripts/release/azure-sign.ps1 "engine/target/$env:RUST_TARGET/release/ps5upload-unrar.exe"
+
+      # Tauri downloads these itself with no checksum (the appimage plugin from a moving
+      # "continuous" release). Pinned URLs and SHA-256s, put in its cache first, so the build
+      # runs only these files.
+      - name: Fetch the AppImage tools (pinned, checksummed; Linux only)
+        if: matrix.platform == 'linux'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          case "$ARCH" in
+            x64)   tools_arch=x86_64 ;;
+            arm64) tools_arch=aarch64 ;;
+            *) echo "::error::no AppImage tools for $ARCH"; exit 1 ;;
+          esac
+          ./scripts/release/appimage-tools.sh "$tools_arch"
+
+      - name: Diagnose linuxdeploy (Linux only)
+        if: matrix.platform == 'linux'
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set +e
+          cd "$RUNNER_TEMP"
+          case "$ARCH" in
+            x64)   tools_arch=x86_64 ;;
+            arm64) tools_arch=aarch64 ;;
+          esac
+          # The build's own linuxdeploy, verified by the step above (a copy: the bundler patches its file).
+          cp "${XDG_CACHE_HOME:-$HOME/.cache}/tauri/linuxdeploy-07333c6-$tools_arch/linuxdeploy-07333c6-$tools_arch.AppImage" linuxdeploy
+          chmod +x linuxdeploy
+          echo "=== linuxdeploy --version (direct) ==="
+          ./linuxdeploy --version
+          rc=$?
+          echo "=== linuxdeploy exit code: $rc ==="
+          if [ $rc -ne 0 ]; then
+            echo "=== retry with extract-and-run explicit ==="
+            ./linuxdeploy --appimage-extract-and-run --version
+          fi
+          exit 0
+
+      - name: Build Tauri bundle
+        working-directory: client
+        shell: bash
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          # The project's certificate (set by "Set up macOS signing"), else ad-hoc.
+          APPLE_SIGNING_IDENTITY: ${{ env.MACOS_SIGNING_IDENTITY || '-' }}
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          RUST_TARGET: ${{ matrix.rust_target }}
+          PLATFORM: ${{ matrix.platform }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
+          LINUXDEPLOY_VERBOSE: "1"
+        run: |
+          if [ "$PLATFORM" = "windows" ]; then
+            # The raw exe AND the NSIS installer from one build. The NSIS
+            # installer bundles the WebView2 bootstrapper, which is
+            # essential on Windows 10 where WebView2 is not pre-installed
+            # (issue #221: app shows in Task Manager but no window appears).
+            # The raw exe is the one the bundler leaves in target/: it
+            # compiles it, stamps it with the bundle type ("nsis") in place
+            # and packs it. A separate --no-bundle build first only made the
+            # second command compile the app crate again (208-294 s on
+            # v7.1.20); the exe shipped was always the second, stamped one.
+            # With signing set up, Tauri signs the app exe and the installer it makes.
+            sign=()
+            if [ -n "${AZURE_SIGNING_ACCOUNT:-}" ]; then
+              script="$(cygpath -w "$GITHUB_WORKSPACE/scripts/release/azure-sign.ps1")"
+              sign=(--config "$(node -e 'console.log(JSON.stringify({bundle:{windows:{signCommand:{cmd:"pwsh",args:["-NoProfile","-File",process.argv[1],"%1"]}}}}))' "$script")")
+            fi
+            build=(npx tauri build --target "$RUST_TARGET" --ci --bundles nsis "${sign[@]}")
+          else
+            build=(npx tauri build --target "$RUST_TARGET" --ci --verbose)
+          fi
+          # Bundling depends on things outside this repo: GitHub's downloads (a 504 fetching
+          # AppRun failed 11.2.2) and the runner's disk images ("hdiutil: Resource busy" failed
+          # 11.1.0). A try costs little: the compile is already done. A real error fails three times.
+          for try in 1 2 3; do
+            if "${build[@]}" 2>&1 | tee "$RUNNER_TEMP/tauri-build.log"; then
+              # Ours are pinned and in its cache already (the step above): one it fetched itself
+              # is unchecked, and means that its cache has moved.
+              if grep -E 'Downloading.*(linuxdeploy|AppRun)' "$RUNNER_TEMP/tauri-build.log"; then
+                echo "::error::tauri downloaded its own AppImage tools; update scripts/release/appimage-tools.sh"
+                exit 1
+              fi
+              exit 0
+            fi
+            [ "$try" = 3 ] && break
+            echo "::warning::tauri build failed (try $try of 3), trying again"
+            if [ "$PLATFORM" = "macos" ]; then
+              for v in /Volumes/PS5Upload* /Volumes/dmg.*; do
+                [ -e "$v" ] && hdiutil detach "$v" -force || true
+              done
+              # The unfinished image of the failed try, or it could be taken for the finished one.
+              find client/src-tauri/target -path '*/bundle/macos/rw.*.dmg' -delete || true
+            fi
+            sleep $((try * 30))
+          done
+          exit 1
+
+      # A release signed with the certificate must carry its designated requirement (identifier
+      # and certificate), never a fallback to ad-hoc: that would reset every user's grants again.
+      - name: Check the macOS signature (when signing is set up)
+        if: runner.os == 'macOS' && env.MACOS_SIGNING == 'true'
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          # The app as it ships: the one inside the .dmg (the bundle targets build only the
+          # .dmg, so no .app is left under bundle/macos). Read-only, never shown in Finder.
+          bundle="client/src-tauri/target/$RUST_TARGET/release/bundle"
+          dmg="$(find "$bundle/dmg" -maxdepth 1 -type f -name '*.dmg' | head -n1)"
+          [ -n "$dmg" ] || { echo "::error::no .dmg produced by tauri"; exit 1; }
+          mnt="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mnt" "$dmg" >/dev/null
+          trap 'hdiutil detach "$mnt" -force >/dev/null 2>&1 || true' EXIT
+          app="$(find "$mnt" -maxdepth 1 -name '*.app' | head -n1)"
+          [ -n "$app" ] || { echo "::error::no .app inside $dmg"; exit 1; }
+          scripts/release/macos-sign.sh check "$app"
+
+      - name: Remove the signing keychain (macOS)
+        if: always() && runner.os == 'macOS' && env.MACOS_SIGNING == 'true'
+        shell: bash
+        run: scripts/release/macos-sign.sh cleanup
+
+      - name: Compile cache stats
+        if: always()
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          tail -n 20 "$RUNNER_TEMP/sccache.log" 2>/dev/null || true
+
+      - name: Collect bundle artefacts
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          dist_abs="$PWD/dist"
+          mkdir -p "$dist_abs"
+          target_root="client/src-tauri/target/${RUST_TARGET}/release"
+          bundle="$target_root/bundle"
+          echo "Scanning $bundle"
+          ls -R "$bundle" || true
+          case "$PLATFORM" in
+            macos)
+              dmg="$(find "$bundle/dmg" -maxdepth 1 -type f -name "*.dmg")"
+              if [ "$(grep -c . <<<"$dmg")" != 1 ]; then
+                echo "::error::expected one .dmg in $bundle/dmg, found: ${dmg:-none}"
+                exit 1
+              fi
+              # An image with a licence agreement can't be opened by the app's own updater.
+              if grep -q "Software License Agreement: true" <<<"$(hdiutil imageinfo "$dmg")"; then
+                echo "::error::the .dmg has a licence agreement, so auto-update would fail"
+                exit 1
+              fi
+              cp -v "$dmg" "$dist_abs/"
+              ;;
+            linux)
+              app="$(scripts/release/pick-appimage.sh "$bundle")"
+              staging="$(mktemp -d)"
+              cp -v "$app" "$staging/PS5Upload.AppImage"
+              chmod +x "$staging/PS5Upload.AppImage"
+              cp -v scripts/release/linux-launcher.sh "$staging/PS5Upload.sh"
+              chmod +x "$staging/PS5Upload.sh"
+              cp -v LICENSE "$staging/LICENSE"
+              (cd "$staging" && zip -9 "$dist_abs/PS5Upload.zip" PS5Upload.AppImage PS5Upload.sh LICENSE)
+              rm -rf "$staging"
+              # The bare AppImage too, for AppImage managers (Shelly, Gear Lever, AppImageLauncher):
+              # it applies the launcher's Wayland + NVIDIA fix itself (linux_gpu.rs).
+              cp -v "$app" "$dist_abs/PS5Upload.AppImage"
+              chmod +x "$dist_abs/PS5Upload.AppImage"
+              deb="$(find "$bundle" -type f -name "*.deb" | head -n1)"
+              if [ -z "$deb" ]; then
+                echo "::error::no .deb produced by tauri"
+                exit 1
+              fi
+              cp -v "$deb" "$dist_abs/PS5Upload.deb"
+              rpm="$(find "$bundle" -type f -name "*.rpm" | head -n1)"
+              if [ -z "$rpm" ]; then
+                echo "::error::no .rpm produced by tauri"
+                exit 1
+              fi
+              cp -v "$rpm" "$dist_abs/PS5Upload.rpm"
+              ;;
+            windows)
+              raw_exe="$target_root/ps5upload-desktop.exe"
+              if [ ! -f "$raw_exe" ]; then
+                echo "::error::raw .exe not found at $raw_exe"
+                ls -la "$target_root" || true
+                exit 1
+              fi
+              staging="$dist_abs/_stage"
+              mkdir -p "$staging"
+              cp -v "$raw_exe" "$staging/PS5Upload.exe"
+              cp -v LICENSE "$staging/LICENSE"
+              rm -f "$dist_abs/PS5Upload.zip"
+              # PowerShell, rather than Bash, expands the $env variables below.
+              # shellcheck disable=SC2016
+              PS5UP_EXE="$staging/PS5Upload.exe" \
+              PS5UP_LICENSE="$staging/LICENSE" \
+              PS5UP_ZIP="$dist_abs/PS5Upload.zip" \
+                pwsh -NoProfile -Command 'Compress-Archive -LiteralPath $env:PS5UP_EXE,$env:PS5UP_LICENSE -DestinationPath $env:PS5UP_ZIP -CompressionLevel Optimal'
+              rm -rf "$staging"
+              # Also ship the NSIS installer (includes WebView2 bootstrapper
+              # for Windows 10 users who don't have Edge/WebView2 installed).
+              nsis_setup="$(find "$bundle" -type f -name "*-setup.exe" 2>/dev/null | head -n1)"
+              if [ -n "$nsis_setup" ] && [ -f "$nsis_setup" ]; then
+                cp -v "$nsis_setup" "$dist_abs/PS5Upload-setup.exe"
+              else
+                # Windows 10 users need it (#221); a release without it is a
+                # broken release, not a warning.
+                echo "::error::NSIS installer not found (WebView2 bootstrapper not bundled)"
+                exit 1
+              fi
+              ;;
+          esac
+          # Ship the engine sidecar binary standalone too (it's also bundled
+          # inside the app). Lets users run/inspect the engine on its own and
+          # keeps a per-OS/arch engine artifact on every release.
+          # The RAR helper goes with it: the engine looks for it next to its own binary.
+          eng_root="engine/target/${RUST_TARGET}/release"
+          if [ "$PLATFORM" = windows ]; then
+            cp -v "$eng_root/ps5upload-engine.exe" "$dist_abs/ps5upload-engine.exe"
+            cp -v "$eng_root/ps5upload-unrar.exe" "$dist_abs/ps5upload-unrar.exe"
+          else
+            cp -v "$eng_root/ps5upload-engine" "$dist_abs/ps5upload-engine"
+            cp -v "$eng_root/ps5upload-unrar" "$dist_abs/ps5upload-unrar"
+          fi
+          ls -la "$dist_abs"
+
+      - name: Upload platform bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ps5upload-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Android APK. The engine is linked in-process (no sidecar), the real
+  # payload (from build-payload) is embedded, and we build one release APK
+  # per ABI (arm64, and 32-bit armv7 for older phones) then sign them (see
+  # android-sign.sh). The release native library is built without its symbol
+  # table (CARGO_PROFILE_RELEASE_STRIP), which took ~24 MB off arm64; Gradle
+  # can't strip it (no ndkVersion in the generated project) and debug builds
+  # from `make run-android` keep their symbols.
+  # Signing uses the ANDROID_KEYSTORE_* repo secrets (stable signature →
+  # seamless updates). Without them the sign step fails and the release
+  # ships no APK: one signed with a throwaway key could not update the
+  # app people already have.
+  # ─────────────────────────────────────────────────────────────────────
