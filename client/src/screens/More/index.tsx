@@ -56,6 +56,7 @@ import { UpdateCheckButton } from "../../layout/UpdateCheckButton";
 import {
   BUG_REPORT_NAV_ITEM,
   ROOMS_NAV_ITEM,
+  FIXED_NAV_ITEMS,
   isFixedNav,
   MAX_PINNED,
   NAV_ITEMS,
@@ -96,7 +97,7 @@ export default function MoreScreen() {
   );
   const matches = useMemo(
     // Rooms is a tab of Play (the tab bar's), found here by its name too.
-    () => filterNavItems([BUG_REPORT_NAV_ITEM, ROOMS_NAV_ITEM, ...visible], query, tr),
+    () => filterNavItems([...(isTauriEnv() ? FIXED_NAV_ITEMS.filter((item) => ["/play", "/rooms", "/bug-report", "/thanks"].includes(item.to)) : [BUG_REPORT_NAV_ITEM, ROOMS_NAV_ITEM]), ...visible], query, tr),
     [visible, query, tr],
   );
   const groups = useMemo(() => groupNavItems(matches.filter((i) => !isFixedNav(i.to))), [matches]);
@@ -193,12 +194,9 @@ export default function MoreScreen() {
         <>
           {/* Pinned, like the sidebar: the way to report a problem is always first. */}
           <ul className="surface-panel mt-4 overflow-hidden p-1.5">
-            <MoreRow
-              item={BUG_REPORT_NAV_ITEM}
-              errorCount={errorCount}
-              updateAvailable={updateAvailable}
-              fixed
-            />
+            {(isTauriEnv() ? FIXED_NAV_ITEMS.filter((item) => ["/play", "/rooms", "/bug-report", "/thanks"].includes(item.to)) : [BUG_REPORT_NAV_ITEM]).map((item) => (
+              <MoreRow key={item.to} item={item} errorCount={errorCount} updateAvailable={updateAvailable} fixed />
+            ))}
           </ul>
           {/* The user's pins, in pin order, like the sidebar's Pinned group; absent until
               something is pinned. Each row also stays in its section below. */}
@@ -318,7 +316,8 @@ export function MoreRow({
   // App log errors: Logs is a tab of Activity & logs (/tasks).
   const showErrors = item.to === "/tasks" && errorCount > 0;
   const showUpdate = item.to === "/settings" && updateAvailable;
-  const hidden = useNavSidebarStore((s) => !fixed && s.hidden.includes(item.to));
+  const canHide = !fixed || (isTauriEnv() && ["/play", "/rooms", "/bug-report", "/thanks"].includes(item.to));
+  const hidden = useNavSidebarStore((s) => canHide && s.hidden.includes(item.to));
   const toggleHidden = useNavSidebarStore((s) => s.toggleHidden);
   const isPinned = useNavSidebarStore((s) => !fixed && s.pinned.includes(item.to));
   const pinnedAll = useNavSidebarStore((s) => s.pinned);
@@ -444,7 +443,7 @@ export function MoreRow({
       )}
       {/* Desktop only: phones navigate by tabs and this list, and have no sidebar to change. A
           fixed screen has no switch: it is always there. */}
-      {!fixed && !order && (
+      {canHide && !order && (
         <button
           type="button"
           onClick={() => toggleHidden(item.to)}
