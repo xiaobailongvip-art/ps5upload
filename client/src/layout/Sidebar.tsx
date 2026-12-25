@@ -74,7 +74,7 @@ export default function Sidebar() {
   const pinned = useNavSidebarStore((s) => s.pinned);
   // Home/Bug report hidden by an older version stay shown, and a pinned screen shows in
   // Pinned: neither is counted.
-  const hiddenCount = hidden.filter((to) => !isFixedNav(to) && !pinned.includes(to)).length;
+  const hiddenCount = hidden.filter((to) => (!isFixedNav(to) || ["/play", "/rooms", "/bug-report", "/thanks"].includes(to)) && !pinned.includes(to)).length;
   const closedSections = useNavSidebarStore((s) => s.closedSections);
   const toggleHidden = useNavSidebarStore((s) => s.toggleHidden);
   const toggleSection = useNavSidebarStore((s) => s.toggleSection);
@@ -150,7 +150,7 @@ export default function Sidebar() {
     // App log errors: Logs is a tab of Activity & logs (/tasks).
     const showErrors = item.to === "/tasks" && errorCount > 0;
     const showUpdate = item.to === "/settings" && updateAvailable;
-    const hasButtons = kind !== "fixed" && !collapsed;
+    const hasButtons = (kind !== "fixed" || ["/play", "/rooms", "/bug-report", "/thanks"].includes(item.to)) && !collapsed;
     const isPinned = pinned.includes(item.to);
     const draggable = kind === "pinned" && !collapsed && dragReorderWorks;
     const buttonClass =
@@ -243,7 +243,7 @@ export default function Sidebar() {
             other arrow goes back); More has the same switches for every screen. */}
         {hasButtons && (
           <span className="absolute end-2 top-1/2 flex -translate-y-1/2 items-center gap-1">
-            <button
+            {kind !== "fixed" && (<button
               type="button"
               tabIndex={-1}
               disabled={pinDisabled}
@@ -261,8 +261,8 @@ export default function Sidebar() {
               className={buttonClass}
             >
               {isPinned ? <PinOff size={14} aria-hidden /> : <Pin size={14} aria-hidden />}
-            </button>
-            {kind === "section" && (
+            </button>)}
+            {kind !== "pinned" && (
               <button
                 type="button"
                 tabIndex={-1}
@@ -343,7 +343,7 @@ export default function Sidebar() {
         aria-label={tr("v5_tab_primary_nav", undefined, "Primary")}
         className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-3 [overscroll-behavior:contain]"
       >
-        <ul className="space-y-1">{FIXED_NAV_ITEMS.map((item) => renderItem(item, "fixed"))}</ul>
+        <ul className="space-y-1">{FIXED_NAV_ITEMS.filter((item) => !["/play", "/rooms", "/bug-report", "/thanks"].includes(item.to) || !hidden.includes(item.to)).map((item) => renderItem(item, "fixed"))}</ul>
         {/* The user's pins, right under Home/Bug report. Not there at all until something is
             pinned: someone who never pins sees no change. */}
         {pinnedItems.length > 0 && (
